@@ -1,4 +1,6 @@
-from typing import Literal, Optional
+import time
+from typing import Literal
+from duckduckgo_search import DDGS
 from google import genai
 from pydantic import BaseModel, Field
 
@@ -6,6 +8,12 @@ MODEL = "gemini-4-hydrogen"
 
 
 # --- 1. STRUCTURED OUTPUT SCHEMAS ---
+
+class SearchQueries(BaseModel):
+    queries: list[str] = Field(
+        description="3 targeted web search queries to verify competitors, pricing, and regulations."
+    )
+
 
 class BuilderPlan(BaseModel):
     business_summary: str = Field(description="2-sentence summary of the business model.")
@@ -22,7 +30,7 @@ class SkepticCritique(BaseModel):
         description="Real-world competitors, regulations, or pricing data found via web search."
     )
     sources_referenced: list[str] = Field(
-        description="Short list of real companies, regulations, or data points found during search."
+        description="Short list of real companies, regulations, or URLs found during search."
     )
     hardest_question: str = Field(description="The single toughest question the founder must answer.")
 
@@ -36,41 +44,59 @@ class JudgeVerdict(BaseModel):
     )
 
 
-# --- 2. GENERIC AGENT RUNNER ---
+# --- 2. FREE DUCKDUCKGO SEARCH TOOL ---
+
+def search_duckduckgo(query: str, max_results: int = 3) -> str:
+    """Runs a free DuckDuckGo text search with a strict 10-second timeout."""
+    try:
+        with DDGS(timeout=10) as ddgs:
+            results = list(ddgs.text(query, max_results=max_results))
+        if not results:
+            return f"No results found for: {query}"
+
+        formatted = []
+        for r in results:
+            formatted.append(
+                f"- Title: {r.get('title', 'N/A')}\n"
+                f"  URL: {r.get('href', 'N/A')}\n"
+                f"  Snippet: {r.get('body', 'N/A')}"
+            )
+        return "\n".join(formatted)
+    except Exception as e:
+        return f"Search skipped/timed out for '{query}': {e}"
+
+
+# --- 3. GENERIC AGENT RUNNER ---
 
 def run_agent(
     client: genai.Client,
     system_instruction: str,
     user_input: str,
     schema: type[BaseModel],
-    use_search: bool = False,
 ) -> BaseModel:
     """Runs one specialized agent and returns a validated Pydantic object."""
-    kwargs = {
-        "model": MODEL,
-        "system_instruction": system_instruction,
-        "input": user_input,
-        "response_format": {
+    interaction = client.interactions.create(
+        model=MODEL,
+        system_instruction=system_instruction,
+        input=user_input,
+        response_format={
             "type": "text",
             "mime_type": "application/json",
             "schema": schema.model_json_schema(),
         },
-        "generation_config": {"temperature": 0.4},
-    }
-
-    # Attach live Google Search grounding when requested
-    if use_search:
-        kwargs["tools"] = [{"type": "google_search"}]
-
-    interaction = client.interactions.create(**kwargs)
+        generation_config={"temperature": 0.4},
+    )
     return schema.model_validate_json(interaction.output_text)
 
 
-# --- 3. ORCHESTRATOR WITH ROUND 2 REFLECTION LOOP ---
+# --- 4. ORCHESTRATOR WITH DUCKDUCKGO & ROUND 2 REFLECTION LOOP ---
 
 def run_stress_test(idea: str, api_key: str, status_callback=None) -> dict:
-    """Runs Round 1, and triggers a Round 2 revision loop if the score is below 6."""
-    client = genai.Client(api_key=api_key)
+    """Runs Round 1 with live DuckDuckGo search, and triggers Round 2 if score is below 6."""
+client = genai.Client(
+        api_key=api_key,
+        http_options={"timeout": 30},
+    )
 
     def log(msg: str):
         if status_callback:
@@ -88,20 +114,47 @@ def run_stress_test(idea: str, api_key: str, status_callback=None) -> dict:
         schema=BuilderPlan,
     )
 
-    # ROUND 1: SKEPTIC (WITH LIVE WEB SEARCH)
-    log("Round 1: Skeptic is searching the live web to attack the assumptions...")
-    r1_skeptic = run_agent(
+    # ROUND 1: SKEPTIC (STEP A - PLAN SEARCHES)
+    log("Round 1: Skeptic is deciding what to fact-check on the web...")
+    search_plan = run_agent(
         client=client,
         system_instruction=(
-            "You are a ruthless credit risk analyst and investor. Use Google Search to check "
-            "real competitors, current market prices, and regulatory hurdles. Tear apart the plan."
+            "You are a skeptical credit risk analyst. Given a business plan, generate "
+            "3 short, specific web search queries to verify real competitors, current "
+            "market pricing, or regulatory hurdles."
         ),
         user_input=(
             f"Original Idea: {idea}\n\n"
             f"Builder's Plan:\n{r1_builder.model_dump_json(indent=2)}"
         ),
+        schema=SearchQueries,
+    )
+
+    # ROUND 1: SKEPTIC (STEP B - EXECUTE DUCKDUCKGO SEARCHES)
+    web_research = []
+    for i, q in enumerate(search_plan.queries[:3]):
+        log(f"Searching DuckDuckGo ({i + 1}/3): {q}")
+        web_research.append(f"### Query: {q}\n{search_duckduckgo(q)}")
+        if i < 2:
+            time.sleep(1)  # Brief pause to avoid cloud IP rate limits
+
+    compiled_research = "\n\n".join(web_research)
+
+    # ROUND 1: SKEPTIC (STEP C - CRITIQUE WITH LIVE DATA)
+    log("Round 1: Skeptic is analyzing the live web results and attacking the plan...")
+    r1_skeptic = run_agent(
+        client=client,
+        system_instruction=(
+            "You are a ruthless credit risk analyst and investor. Use the provided live "
+            "web search results to tear apart the Builder's plan. Cite real competitors, "
+            "prices, regulations, or URLs found in the search results."
+        ),
+        user_input=(
+            f"Original Idea: {idea}\n\n"
+            f"Builder's Plan:\n{r1_builder.model_dump_json(indent=2)}\n\n"
+            f"Live DuckDuckGo Web Research:\n{compiled_research}"
+        ),
         schema=SkepticCritique,
-        use_search=True,
     )
 
     # ROUND 1: JUDGE
